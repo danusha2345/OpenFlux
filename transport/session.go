@@ -36,6 +36,7 @@ type Session struct {
 
 	keepaliveInterval time.Duration
 	linkTimeout       time.Duration
+	idleTimeout       time.Duration // exit: release a session after every carrier goes silent
 	peerKeepalive     bool
 	noPong            bool
 
@@ -245,6 +246,7 @@ func NewSession(p PeerParameters, exit bool) (*Session, error) {
 
 		keepaliveInterval: 10 * time.Second,
 		linkTimeout:       30 * time.Second,
+		idleTimeout:       exitIdleTimeout,
 	}
 	if _, err := rand.Read(s.local[:]); err != nil {
 		return nil, err
@@ -418,6 +420,12 @@ func (s *Session) Start() error {
 		}
 	}
 	classic := s.classic
+	// Account for startup and the loops before Stop can begin waiting.
+	loops := 1
+	if !exit {
+		loops++
+	}
+	s.wg.Add(len(links) + loops)
 	s.mu.Unlock()
 
 	role := "client"
@@ -428,21 +436,29 @@ func (s *Session) Start() error {
 		role, timeout, shortID(local), order, classic)
 
 	for _, link := range links {
-		if err := s.startLink(link); err != nil {
-			utils.Infof("[SESSION] carrier %q failed to start: %v; retrying in the background", link.name, err)
-			s.superviseLink(link)
-		} else {
-			utils.Debugf("[SESSION] transport %q started (priority=%d)", link.name, link.priority)
-		}
+		// A provider's authorization may take tens of seconds. It must not
+		// hold up an already working carrier, or the exit's network backend.
+		go func() {
+			defer s.wg.Done()
+			if err := s.startLink(link); err != nil {
+				select {
+				case <-s.done:
+					return
+				default:
+				}
+				utils.Infof("[SESSION] carrier %q failed to start: %v; retrying in the background", link.name, err)
+				s.superviseLink(link)
+			} else {
+				utils.Debugf("[SESSION] transport %q started (priority=%d)", link.name, link.priority)
+			}
+		}()
 	}
-	s.wg.Add(1)
 	go s.keepaliveLoop()
 	if exit {
 		utils.Debugf("[SESSION] exit: Start returning, waiting for a client")
 		return nil
 	}
 
-	s.wg.Add(1)
 	go s.helloLoop()
 
 	if classic == ClassicFallback {
@@ -549,10 +565,14 @@ func (s *Session) diagnose() string {
 }
 
 func (s *Session) startLink(link *transportLink) error {
+	// Wire the receive chain before the carrier starts: a listener bound in
+	// Start can accept a peer at once, and a frame arriving before the chain
+	// is in place is dropped silently - the peer's first hello, on a fresh
+	// node, gone for good.
+	link.batched.Receive(func(p []byte) { s.receive(link, p) })
 	if err := link.batched.Start(); err != nil {
 		return err
 	}
-	link.batched.Receive(func(p []byte) { s.receive(link, p) })
 	if link.classicCodec != nil {
 		if err := link.classicCodec.Start(); err != nil {
 			utils.Debugf("[SESSION] %q classic pipeline: %v", link.name, err)
@@ -682,6 +702,8 @@ func (s *Session) helloLoop() {
 	}
 }
 
+const exitIdleTimeout = 5 * time.Minute
+
 func (s *Session) keepaliveLoop() {
 	defer s.wg.Done()
 	tick := time.NewTicker(s.keepaliveInterval)
@@ -693,9 +715,26 @@ func (s *Session) keepaliveLoop() {
 		case <-tick.C:
 		}
 		s.mu.Lock()
-		if !s.exit && s.ready && s.peerKeepalive && s.peerSilentLocked() {
+		if !s.exit && s.ready {
+			bound := s.linkTimeout
+			if !s.peerKeepalive {
+				// A peer that has not answered a single ping either predates
+				// keepalive (its silence in idle is normal, so wait longer
+				// before giving up on it) or the session is too young to have
+				// pinged yet. Waiting forever is the one thing it must not
+				// mean: a node restarted under such a client used to leave it
+				// a zombie, helloing into a session the node would never
+				// answer, with no way out but a client restart.
+				bound = 6 * s.linkTimeout
+			}
+			if s.peerSilentForLocked(bound) {
+				s.resetLocked()
+				utils.Infof("[SESSION] exit silent on every carrier for %v: handshaking again", bound)
+			}
+		}
+		if s.exit && s.ready && s.peerSilentForLocked(s.idleTimeout) {
 			s.resetLocked()
-			utils.Infof("[SESSION] exit silent on every carrier for %v: handshaking again", s.linkTimeout)
+			utils.Infof("[SESSION] client silent on every carrier for %v: idle until its next hello", s.idleTimeout)
 		}
 		var quiet []*transportLink
 		if s.ready {
@@ -720,9 +759,12 @@ func (s *Session) keepaliveLoop() {
 	}
 }
 
-func (s *Session) peerSilentLocked() bool {
+// peerSilentForLocked reports whether every carrier has been silent for at
+// least d: nothing was heard on any of them, whatever this side sent.
+// Caller holds s.mu.
+func (s *Session) peerSilentForLocked(d time.Duration) bool {
 	for _, l := range s.links {
-		if time.Since(l.lastHeard) < s.linkTimeout {
+		if time.Since(l.lastHeard) < d {
 			return false
 		}
 	}
@@ -1414,10 +1456,14 @@ func (s *Session) receiveHello(link *transportLink, env *control.Envelope) {
 	}
 	link.lastHeard = time.Now()
 	var names []string
-	if changed || (!wasReady && echo) || (wasReady && env.Hello.Ready == 0) {
+	// An initial hello (zero peer echo) gets an answer every time it is
+	// offered while the session is open: the client repeats it when our
+	// first reply was lost, and only the first one was ever answered.
+	if changed || (!wasReady && (echo || zero)) || (wasReady && env.Hello.Ready == 0) {
 		names = append(names, s.order...)
 	}
 	peer := s.peer
+	probe := echo && !s.exit && env.Hello.Ready == 1 && !s.peerKeepalive
 	s.mu.Unlock()
 
 	s.cntHelloAccept.Add(1)
@@ -1435,6 +1481,12 @@ func (s *Session) receiveHello(link *transportLink, env *control.Envelope) {
 		if err := s.helloVia(name); err != nil {
 			utils.Debugf("[SESSION] hello reply via %q: %v", name, err)
 		}
+	}
+	if probe {
+		// Wait for the exit's ready acknowledgement and queue the final hello
+		// first. An earlier ping can overtake it and be discarded by an exit
+		// that has not completed its handshake yet.
+		go func() { _ = s.sendControlVia(link, control.SubtypeLinkPing, nil) }()
 	}
 }
 

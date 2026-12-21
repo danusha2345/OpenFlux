@@ -1,0 +1,30 @@
+[Unit]
+Description=OpenFlux exit (%i)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=openflux
+Group=openflux
+StateDirectory=openflux
+WorkingDirectory=/var/lib/openflux
+Environment=CUPS_CODE=1
+Environment=CUPS_ROOMS=2
+Environment=CUPS_RPC_RATE=5
+Environment=GOMEMLIMIT=192MiB
+ExecStart=/opt/openflux/openflux --config=/etc/openflux/%i.conf --negotiate
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=45
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+UMask=0077
+LimitNOFILE=16384
+
+[Install]
+WantedBy=multi-user.target

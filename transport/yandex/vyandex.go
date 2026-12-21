@@ -294,6 +294,19 @@ func authorizeWithJar(docURL string, jar http.CookieJar) (*volgaAuth, error) {
 
 	utils.Debugf("[VOLGA] office keys: %v", mapKeys(office))
 
+	// Since late October 2026 Yandex may send the editor's session in
+	// officeActionData.editor_config (an object, or the same as JSON text)
+	// instead of at the top level: take it from there when it is missing.
+	if nested := nestedConfig(office["editor_config"]); nested != nil {
+		for _, k := range []string{"action_url", "access_token", "access_token_ttl", "resource_url"} {
+			if _, ok := office[k]; !ok {
+				if v, ok := nested[k]; ok {
+					office[k] = v
+				}
+			}
+		}
+	}
+
 	actionURL := getStr(office, "action_url")
 	accessToken := getStr(office, "access_token")
 	ttl := office["access_token_ttl"]
@@ -311,7 +324,13 @@ func authorizeWithJar(docURL string, jar http.CookieJar) (*volgaAuth, error) {
 	}
 
 	if actionURL == "" {
-		return nil, fmt.Errorf("action_url missing (keys: %v)", mapKeys(office))
+		logEditorShape(office)
+		// Yandex opened the document but not in its editor: say why it
+		// thinks so (access by link, the visitor's rights), not just which
+		// keys came, so "view only" and "signed out" can be told apart.
+		return nil, fmt.Errorf("action_url missing: office_access_state=%v rights=%v is_owner=%v editor action=%q (keys: %v; editor_config keys: %v)",
+			office["office_access_state"], office["rights"], office["is_owner"], getStr(editor, "action"), mapKeys(office),
+			mapKeys(nestedConfig(office["editor_config"])))
 	}
 	if a.AccessToken == "" {
 		return nil, fmt.Errorf("access_token missing")
@@ -438,6 +457,38 @@ func CheckVolgaDocument(docURL string, jar http.CookieJar) (VolgaDocument, error
 	return VolgaDocument{DocID: a.DocID, Editable: a.Action == "" || a.Action == "edit"}, nil
 }
 
+// logEditorShape says, once in a while, which editor Yandex opened the
+// document in when it is not the one this transport speaks to, and the
+// shape of its config: names and kinds only, never the token or links.
+func logEditorShape(office map[string]interface{}) {
+	nested := nestedConfig(office["editor_config"])
+	if nested == nil || !utils.Throttled("volga.editorshape", time.Minute) {
+		return
+	}
+	ec := nestedConfig(nested["editorConfig"])
+	doc := nestedConfig(nested["document"])
+	utils.Infof("[VOLGA] editor %v: type=%v documentType=%v; editorConfig keys %v (mode=%v, coEditing=%v); document keys %v (fileType=%v)",
+		office["office_online_editor_type"], nested["type"], nested["documentType"], mapKeys(ec), ec["mode"], ec["coEditing"],
+		mapKeys(doc), doc["fileType"])
+}
+
+// nestedConfig is a config object Yandex sends either as an object or as
+// its JSON text; nil when it is neither.
+func nestedConfig(v interface{}) map[string]interface{} {
+	switch c := v.(type) {
+	case map[string]interface{}:
+		return c
+	case string:
+		var m map[string]interface{}
+		dec := json.NewDecoder(strings.NewReader(c))
+		dec.UseNumber()
+		if dec.Decode(&m) == nil {
+			return m
+		}
+	}
+	return nil
+}
+
 func getStr(m map[string]interface{}, key string) string {
 	if m == nil {
 		return ""
@@ -540,6 +591,7 @@ type relayClient struct {
 	// Stop must also be safe to call twice.
 	stopMu   sync.RWMutex
 	stopped  bool
+	started  bool
 	stopOnce sync.Once
 
 	// onAuthRejected asks for a fresh authorization. The relay calls it
@@ -584,8 +636,14 @@ func newRelayClient(auth *atomic.Pointer[volgaAuth], cfg VolgaConfig, stats *Vol
 }
 
 func (r *relayClient) Start() {
+	r.stopMu.Lock()
+	defer r.stopMu.Unlock()
+	if r.started || r.stopped {
+		return
+	}
+	r.started = true
+	r.wg.Add(r.workers)
 	for i := 0; i < r.workers; i++ {
-		r.wg.Add(1)
 		go r.worker(i)
 	}
 	utils.Debugf("[VOLGA] relay pool started: %d workers, batch=%d timeout=%v",
@@ -602,6 +660,7 @@ func (r *relayClient) Stop() {
 		r.stopMu.Unlock()
 	})
 	r.wg.Wait()
+	r.httpClient.CloseIdleConnections()
 }
 
 func (r *relayClient) Send(data []byte) error {
@@ -883,8 +942,11 @@ type wsListener struct {
 	connMu sync.Mutex
 	conn   *websocket.Conn
 
-	ctx    context.Context
-	cancel context.CancelFunc
+	ctx       context.Context
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+	onState   func(bool)
+	reconnect chan struct{}
 }
 
 func newWSListener(auth *atomic.Pointer[volgaAuth], authorizeFn func() (*volgaAuth, error),
@@ -900,16 +962,22 @@ func newWSListener(auth *atomic.Pointer[volgaAuth], authorizeFn func() (*volgaAu
 		onData:      onData,
 		ctx:         ctx,
 		cancel:      cancel,
+		reconnect:   make(chan struct{}, 1),
 	}
 }
 
 func (w *wsListener) Start() {
-	go w.run()
+	w.wg.Add(1)
+	go func() {
+		defer w.wg.Done()
+		w.run()
+	}()
 }
 
 func (w *wsListener) Stop() {
 	w.cancel()
 	w.RequestReconnect()
+	w.wg.Wait()
 }
 
 // RequestReconnect drops the current WebSocket; run reconnects with a
@@ -920,6 +988,10 @@ func (w *wsListener) RequestReconnect() {
 		_ = w.conn.Close()
 	}
 	w.connMu.Unlock()
+	select {
+	case w.reconnect <- struct{}{}:
+	default:
+	}
 }
 
 // refreshAuth publishes a new authorization to the listener and the relay.
@@ -980,6 +1052,7 @@ func (w *wsListener) run() {
 		utils.Debugf("[VOLGA] WS reconnect in %v", delay)
 		select {
 		case <-time.After(delay):
+		case <-w.reconnect:
 		case <-w.ctx.Done():
 			return
 		}
@@ -1032,12 +1105,16 @@ func (w *wsListener) connect() error {
 		WriteBufferSize:  w.config.WSWriteBufferSize,
 	}
 
-	conn, _, err := dialer.Dial(wsURL, header)
+	conn, _, err := dialer.DialContext(w.ctx, wsURL, header)
 	if err != nil {
 		return fmt.Errorf("dial: %w", err)
 	}
 	defer conn.Close()
 	w.connMu.Lock()
+	if w.ctx.Err() != nil {
+		w.connMu.Unlock()
+		return w.ctx.Err()
+	}
 	w.conn = conn
 	w.connMu.Unlock()
 	defer func() {
@@ -1047,6 +1124,15 @@ func (w *wsListener) connect() error {
 		}
 		w.connMu.Unlock()
 	}()
+	select {
+	case <-w.reconnect:
+		return fmt.Errorf("authorization refresh requested")
+	default:
+	}
+	if w.onState != nil {
+		w.onState(true)
+		defer w.onState(false)
+	}
 
 	utils.Debugf("[VOLGA] WS connected")
 	started := time.Now()
@@ -1200,6 +1286,9 @@ func decodeBatch(decoded []byte) [][]byte {
 
 type YandexVolgaTransport struct {
 	*transport.BaseTransport
+	// Start, Stop and cookie updates must not publish overlapping link sets.
+	lifecycleMu sync.Mutex
+	loops       sync.WaitGroup
 
 	docURL string
 	config VolgaConfig
@@ -1249,6 +1338,11 @@ func (t *YandexVolgaTransport) SetErrorNotifier(fn func(err error, transportName
 }
 
 func (t *YandexVolgaTransport) Start() error {
+	t.lifecycleMu.Lock()
+	defer t.lifecycleMu.Unlock()
+	if t.IsRunning() {
+		return nil
+	}
 	if err := t.BaseTransport.Start(); err != nil {
 		return err
 	}
@@ -1256,6 +1350,7 @@ func (t *YandexVolgaTransport) Start() error {
 	utils.Debugf("[VOLGA] authorizing...")
 	auth, err := authorizeWithJar(t.docURL, t.jar())
 	if err != nil {
+		_ = t.BaseTransport.Stop()
 		if errors.Is(err, ErrCaptchaRequired) || errors.Is(err, ErrLoginRequired) {
 			reason := "smartcaptcha"
 			if errors.Is(err, ErrLoginRequired) {
@@ -1267,11 +1362,12 @@ func (t *YandexVolgaTransport) Start() error {
 		}
 		return fmt.Errorf("auth: %w", err)
 	}
+	t.keepAliveStop = make(chan struct{})
 	t.startLinks(auth)
 
-	go t.keepAliveLoop()
-	go t.statsLoop()
-	t.SetConnected(true)
+	t.loops.Add(2)
+	go func() { defer t.loops.Done(); t.keepAliveLoop() }()
+	go func() { defer t.loops.Done(); t.statsLoop() }()
 
 	utils.Debugf("[VOLGA] transport started: user=%d", auth.UserID)
 	return nil
@@ -1283,7 +1379,15 @@ func (t *YandexVolgaTransport) startLinks(auth *volgaAuth) {
 	t.auth.Store(auth)
 	relay := newRelayClient(&t.auth, t.config, t.stats)
 	ws := newWSListener(&t.auth, func() (*volgaAuth, error) {
-		return authorizeWithJar(t.docURL, t.jar())
+		auth, err := authorizeWithJar(t.docURL, t.jar())
+		if t.errNotifier != nil && (errors.Is(err, ErrCaptchaRequired) || errors.Is(err, ErrLoginRequired)) {
+			reason := "smartcaptcha"
+			if errors.Is(err, ErrLoginRequired) {
+				reason = "login"
+			}
+			t.errNotifier(err, "vyandex", t.docURL, "", reason)
+		}
+		return auth, err
 	}, t.config, t.stats, relay, func(data []byte) {
 		t.onDataMu.RLock()
 		cb := t.onData
@@ -1295,6 +1399,7 @@ func (t *YandexVolgaTransport) startLinks(auth *volgaAuth) {
 	})
 	// A reconnect of the listener refreshes the authorization for both.
 	relay.onAuthRejected = ws.RequestReconnect
+	ws.onState = t.SetConnected
 	relay.Start()
 	ws.Start()
 	t.linkMu.Lock()
@@ -1306,6 +1411,7 @@ func (t *YandexVolgaTransport) startLinks(auth *volgaAuth) {
 func (t *YandexVolgaTransport) stopLinks() {
 	t.linkMu.Lock()
 	relay, ws := t.relay, t.ws
+	t.relay, t.ws = nil, nil
 	t.linkMu.Unlock()
 	if ws != nil {
 		ws.Stop()
@@ -1316,14 +1422,18 @@ func (t *YandexVolgaTransport) stopLinks() {
 }
 
 func (t *YandexVolgaTransport) Stop() error {
+	t.lifecycleMu.Lock()
+	defer t.lifecycleMu.Unlock()
+	err := t.BaseTransport.Stop()
 	select {
 	case <-t.keepAliveStop:
 	default:
 		close(t.keepAliveStop)
 	}
 	t.stopLinks()
+	t.loops.Wait()
 	t.SetConnected(false)
-	return t.BaseTransport.Stop()
+	return err
 }
 
 func (t *YandexVolgaTransport) Send(data []byte) error {
@@ -1504,6 +1614,8 @@ func (t *YandexVolgaTransport) ApplyCookies(values map[string]string) error {
 	if len(values) == 0 {
 		return nil
 	}
+	t.lifecycleMu.Lock()
+	defer t.lifecycleMu.Unlock()
 	jar, _ := cookiejar.New(nil)
 	u, _ := url.Parse(t.docURL)
 	cookies := siteCookies(u, values)
@@ -1523,16 +1635,14 @@ func (t *YandexVolgaTransport) ApplyCookies(values map[string]string) error {
 
 	utils.Debugf("[VOLGA] applied %d cookies, forcing reconnect", len(cookies))
 
-	t.stopLinks()
-	if t.IsRunning() {
-		utils.SafeGo("volga.reconnect", func() {
-			auth, err := authorizeWithJar(t.docURL, t.jar())
-			if err != nil {
-				utils.Debugf("[VOLGA] re-authorize: %v", err)
-				return
-			}
-			t.startLinks(auth)
-		})
+	// The existing listener refreshes auth using the current jar. Replacing
+	// the relay here spawned overlapping worker pools on concurrent updates,
+	// and a late authorization could even start a pool after Stop.
+	t.linkMu.Lock()
+	ws := t.ws
+	t.linkMu.Unlock()
+	if t.IsRunning() && ws != nil {
+		ws.RequestReconnect()
 	}
 	return nil
 }

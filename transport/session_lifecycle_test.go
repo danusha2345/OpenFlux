@@ -69,6 +69,14 @@ func TestSessionStartsEveryTransport(t *testing.T) {
 	if err := client.Start(); err != nil {
 		t.Fatal(err)
 	}
+	eventually(t, "every initial carrier start", func() bool {
+		for _, name := range []string{"direct", "yandex"} {
+			if cw[name].starts.Load() == 0 || ew[name].starts.Load() == 0 {
+				return false
+			}
+		}
+		return true
+	})
 	for _, name := range []string{"direct", "yandex"} {
 		if cw[name].starts.Load() != 1 || ew[name].starts.Load() != 1 {
 			t.Fatalf("%s started client=%d exit=%d, want 1 each",

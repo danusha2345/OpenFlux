@@ -4,6 +4,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/p1neappleXpress/OpenFlux/transport/control"
 )
 
 func fastKeepalive(sessions ...*Session) {
@@ -70,21 +72,36 @@ func TestSessionFailsOverWhenCarrierStopsReachingPeer(t *testing.T) {
 }
 
 func TestSessionPrefersHigherPriorityCarrier(t *testing.T) {
-	client, exit, cw, _ := linkedSessions(t, "direct", "yandex")
+	client, exit, _, _ := linkedSessions(t, "direct", "yandex")
 	var got atomic.Int32
 	exit.Receive(func([]byte) { got.Add(1) })
 	startPair(t, client, exit)
 
-	before := sentCount(cw["yandex"])
+	// The standby also carries handshake/keepalive frames. Count decoded
+	// IPv4 packets on that link rather than treating every control frame as
+	// misrouted user traffic.
+	standbyData := receivedDataOn(exit, "yandex")
 	for i := 0; i < 5; i++ {
 		if err := client.Send(testIPv4(40, 6)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	eventually(t, "data delivery", func() bool { return got.Load() == 5 })
-	if after := sentCount(cw["yandex"]); after != before {
-		t.Fatalf("lower-priority carrier carried data while the preferred one was live (%d -> %d)", before, after)
+	if n := standbyData.Load(); n != 0 {
+		t.Fatalf("lower-priority carrier carried %d data packets while the preferred one was live", n)
 	}
+}
+
+func receivedDataOn(s *Session, name string) *atomic.Int32 {
+	var data atomic.Int32
+	link := s.links[name]
+	link.batched.Receive(func(p []byte) {
+		if env, err := control.Decode(p); err == nil && env.Kind == control.KindIPv4 {
+			data.Add(1)
+		}
+		s.receive(link, p)
+	})
+	return &data
 }
 
 // Peers that predate keepalive never answer pings; their carriers must not

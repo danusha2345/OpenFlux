@@ -166,6 +166,8 @@ func NewBaseTransport(config TransportConfig) *BaseTransport {
 }
 
 func (b *BaseTransport) Start() error {
+	b.Mu.Lock()
+	defer b.Mu.Unlock()
 	b.doneOnce = sync.Once{}
 	b.done = make(chan struct{})
 	b.running.Store(1)
@@ -174,6 +176,8 @@ func (b *BaseTransport) Start() error {
 }
 
 func (b *BaseTransport) Stop() error {
+	b.Mu.Lock()
+	defer b.Mu.Unlock()
 	b.running.Store(0)
 	b.connected.Store(0)
 	if b.done != nil {
@@ -233,6 +237,9 @@ func (b *BaseTransport) GetSession(accessor func(interface{})) {
 }
 
 func (b *BaseTransport) Stats() TransportStats {
+	b.Mu.RLock()
+	started := b.startTime
+	b.Mu.RUnlock()
 	return TransportStats{
 		BytesSent:     atomic.LoadUint64(&b.stats.BytesSent),
 		BytesReceived: atomic.LoadUint64(&b.stats.BytesReceived),
@@ -240,7 +247,7 @@ func (b *BaseTransport) Stats() TransportStats {
 		PacketsRecv:   atomic.LoadUint64(&b.stats.PacketsRecv),
 		Reconnects:    uint64(b.reconnectAttempts.Load()),
 		Connected:     b.IsConnected(),
-		Uptime:        time.Since(b.startTime),
+		Uptime:        time.Since(started),
 	}
 }
 
